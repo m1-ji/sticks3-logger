@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StickS3 Logger</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #f5f7fa;
+      color: #182230;
+    }
+    body {
+      margin: 0;
+      padding: 20px;
+    }
+    main {
+      max-width: 760px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 24px;
+      margin: 0 0 16px;
+    }
+    section {
+      background: #fff;
+      border: 1px solid #d7dee8;
+      border-radius: 8px;
+      padding: 16px;
+      margin: 14px 0;
+    }
+    label {
+      display: block;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      font-size: 18px;
+      padding: 10px 12px;
+      border: 1px solid #b7c0cc;
+      border-radius: 6px;
+    }
+    button {
+      appearance: none;
+      border: 0;
+      border-radius: 6px;
+      padding: 11px 14px;
+      margin: 6px 6px 6px 0;
+      background: #1167b1;
+      color: #fff;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    button.secondary {
+      background: #4f5b67;
+    }
+    button.danger {
+      background: #b42318;
+    }
+    video {
+      width: 100%;
+      max-height: 45vh;
+      background: #111;
+      border-radius: 8px;
+      object-fit: cover;
+    }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #101820;
+      color: #eef7ff;
+      border-radius: 8px;
+      padding: 12px;
+      min-height: 72px;
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>StickS3 測定</h1>
+
+  <section>
+    <label for="machine">機械番号</label>
+    <input id="machine" autocomplete="off" inputmode="text" placeholder="QRを読むか、機械番号を入力">
+    <button id="scan">QRを読み取る</button>
+    <button id="connect" class="secondary">StickS3に接続</button>
+    <button id="send">測定開始</button>
+    <button id="stop" class="danger">測定停止</button>
+  </section>
+
+  <section>
+    <video id="preview" playsinline hidden></video>
+    <pre id="log">未接続です。</pre>
+  </section>
+</main>
+
+<script>
+const UART_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const UART_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const UART_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+let device;
+let rxCharacteristic;
+let txCharacteristic;
+let scanTimer;
+let stream;
+
+const machineInput = document.getElementById('machine');
+const preview = document.getElementById('preview');
+const logBox = document.getElementById('log');
+const encoder = new TextEncoder();
+
+function log(message) {
+  logBox.textContent = `${new Date().toLocaleString()}\n${message}\n\n${logBox.textContent}`;
+}
+
+function parseQrText(text) {
+  try {
+    const data = JSON.parse(text);
+    if (data.machine) return String(data.machine).trim();
+    if (data.machine_id) return String(data.machine_id).trim();
+  } catch (_) {
+  }
+  return text.trim();
+}
+
+async function stopCamera() {
+  clearInterval(scanTimer);
+  scanTimer = undefined;
+  preview.hidden = true;
+  if (stream) {
+    stream.getTracks().forEach(track => track.stop());
+    stream = undefined;
+  }
+}
+
+document.getElementById('scan').addEventListener('click', async () => {
+  if (!('BarcodeDetector' in window)) {
+    log('このブラウザはQR自動読み取りに未対応です。機械番号を手入力してください。');
+    return;
+  }
+
+  const detector = new BarcodeDetector({ formats: ['qr_code'] });
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+  preview.srcObject = stream;
+  preview.hidden = false;
+  await preview.play();
+  log('QRをカメラに向けてください。');
+
+  scanTimer = setInterval(async () => {
+    const codes = await detector.detect(preview);
+    if (codes.length > 0) {
+      const machine = parseQrText(codes[0].rawValue);
+      machineInput.value = machine;
+      log(`QRから機械番号を読み取りました: ${machine}`);
+      await stopCamera();
+    }
+  }, 400);
+});
+
+document.getElementById('connect').addEventListener('click', async () => {
+  if (!navigator.bluetooth) {
+    log('Web Bluetoothに未対応です。Android版ChromeまたはEdgeで開いてください。');
+    return;
+  }
+  device = await navigator.bluetooth.requestDevice({
+    filters: [{ namePrefix: 'StickS3' }],
+    optionalServices: [UART_SERVICE]
+  });
+  device.addEventListener('gattserverdisconnected', () => log('StickS3との接続が切れました。'));
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(UART_SERVICE);
+  rxCharacteristic = await service.getCharacteristic(UART_RX);
+  txCharacteristic = await service.getCharacteristic(UART_TX);
+  await txCharacteristic.startNotifications();
+  txCharacteristic.addEventListener('characteristicvaluechanged', event => {
+    const text = new TextDecoder().decode(event.target.value);
+    log(`StickS3: ${text}`);
+  });
+  log(`接続しました: ${device.name}`);
+});
+
+document.getElementById('send').addEventListener('click', async () => {
+  if (!rxCharacteristic) {
+    log('先にStickS3へ接続してください。');
+    return;
+  }
+  const machine = machineInput.value.trim();
+  if (!machine) {
+    log('機械番号が空です。');
+    return;
+  }
+  const payload = {
+    action: 'start',
+    machine,
+    isoTime: new Date().toISOString()
+  };
+  await rxCharacteristic.writeValue(encoder.encode(JSON.stringify(payload)));
+  log('測定開始を送信しました。');
+});
+
+document.getElementById('stop').addEventListener('click', async () => {
+  if (!rxCharacteristic) {
+    log('先にStickS3へ接続してください。');
+    return;
+  }
+  await rxCharacteristic.writeValue(encoder.encode(JSON.stringify({ action: 'stop' })));
+  log('測定停止を送信しました。');
+});
+</script>
+</body>
+</html>
